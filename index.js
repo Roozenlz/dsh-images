@@ -16,7 +16,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildEditForm, buildRequest, dimensionsOf, editsEndpoint, extensionOf, imagesEndpoint, parseReply, errorMessage, sniffMediaType, INPUT_TYPES, MAX_INPUT_IMAGES, SIZES } from './lib/provider.mjs';
+import { buildEditForm, buildInlineImageBody, buildRequest, dimensionsOf, editsEndpoint, editsUnavailable, extensionOf, imagesEndpoint, parseReply, errorMessage, prefersInlineImages, sniffMediaType, INPUT_TYPES, MAX_INPUT_IMAGES, SIZES } from './lib/provider.mjs';
 import { costFromList, estimateCost, familyOf, knownFamily, looksLikeImageModel, providerPerImage, totalsOf, PRICE_LIST_DATE } from './lib/pricing.mjs';
 import { catalogNames, catalogPerImage, createCatalog, lookupCatalog } from './lib/catalog.mjs';
 import { createStore, newId } from './lib/store.mjs';
@@ -69,6 +69,19 @@ const DEFAULT_TIMEOUT_MS = 180_000;
 const MAX_N = 4;
 
 /**
+ * How input images travel: the provider's multipart edit (`edits`), or its generation
+ * body (`inline`). `auto` follows the provider's image API; the row can pin either.
+ * @param {object} settings
+ * @param {string} baseURL
+ * @returns {'edits'|'inline'}
+ */
+export function editTransportOf(settings, baseURL) {
+  const asked = String(settings?.editTransport ?? '').trim();
+  if (asked === 'edits' || asked === 'inline') return asked;
+  return prefersInlineImages(baseURL) ? 'inline' : 'edits';
+}
+
+/**
  * Normalize the Loader row's config.
  * @param {unknown} config
  */
@@ -86,6 +99,8 @@ export function settingsOf(config) {
     quality: str(c.quality),
     pricePerImage: Number.isFinite(Number(c.pricePerImage)) && Number(c.pricePerImage) > 0 ? Number(c.pricePerImage) : 0,
     currency: str(c.currency).toUpperCase() || 'USD',
+    // 'auto' follows the provider's image API; 'edits' or 'inline' pins the transport for input images.
+    editTransport: ['edits', 'inline'].includes(str(c.editTransport)) ? str(c.editTransport) : 'auto',
     // '' for the LiteLLM catalog, 'off' for none, or the URL of a file in its format.
     priceCatalog: c.priceCatalog === false ? 'off' : str(c.priceCatalog),
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS,
@@ -426,7 +441,7 @@ export function resolveInputs(ctx, store, list, exec) {
       const expanded = ref.startsWith('~/') ? join(homedir(), ref.slice(2)) : ref;
       const path = isAbsolute(expanded) ? expanded : resolvePath(cwdOf(ctx, exec), expanded);
       bytes = readInput(path, ref);
-      name = path.split('/').pop() || `input-${i + 1}`;
+      name = path.split(/[\\/]/).pop() || `input-${i + 1}`;
     }
     const mediaType = sniffMediaType(bytes);
     if (!mediaType || !INPUT_TYPES.includes(mediaType)) {
@@ -476,27 +491,45 @@ export async function generate(ctx, settings, store, args, exec, keys, priceOf, 
 
   const timer = AbortSignal.timeout(settings.timeoutMs);
   const signal = exec?.signal ? AbortSignal.any([exec.signal, timer]) : timer;
-  // A multipart body sets its own content type, boundary included.
-  const headers = { ...(inputs.length > 0 ? {} : { 'content-type': 'application/json' }), ...target.headers };
-  if (target.apiKey !== '') headers.authorization = `Bearer ${target.apiKey}`;
-  const endpoint = inputs.length > 0 ? editsEndpoint(target.baseURL) : imagesEndpoint(target.baseURL);
-  const payload = inputs.length > 0 ? buildEditForm(body, inputs) : JSON.stringify(body);
+  const transport = inputs.length > 0 ? editTransportOf(settings, target.baseURL) : 'none';
 
-  let res;
-  try {
-    res = await fetch(endpoint, { method: 'POST', headers, body: payload, signal });
-  } catch (error) {
-    if (exec?.signal?.aborted) throw new Error('the image request was cancelled');
-    if (timer.aborted) throw new Error(`the provider did not answer within ${Math.round(settings.timeoutMs / 1000)}s`);
-    throw new Error(`could not reach ${target.provider || target.baseURL}: ${error?.message ?? error}`);
+  /** One attempt: the multipart edit, or a generation body carrying its images. */
+  const post = async (how) => {
+    // A multipart body sets its own content type, boundary included.
+    const headers = { ...(how === 'edits' ? {} : { 'content-type': 'application/json' }), ...target.headers };
+    if (target.apiKey !== '') headers.authorization = `Bearer ${target.apiKey}`;
+    const endpoint = how === 'edits' ? editsEndpoint(target.baseURL) : imagesEndpoint(target.baseURL);
+    const payload =
+      how === 'edits' ? buildEditForm(body, inputs) : JSON.stringify(how === 'inline' ? buildInlineImageBody(body, inputs) : body);
+    let response;
+    try {
+      response = await fetch(endpoint, { method: 'POST', headers, body: payload, signal });
+    } catch (error) {
+      if (exec?.signal?.aborted) throw new Error('the image request was cancelled');
+      if (timer.aborted) throw new Error(`the provider did not answer within ${Math.round(settings.timeoutMs / 1000)}s`);
+      throw new Error(`could not reach ${target.provider || target.baseURL}: ${error?.message ?? error}`);
+    }
+    const raw = await response.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = undefined;
+    }
+    return { res: response, text: raw, json: parsed };
+  };
+
+  let attempt = await post(transport);
+  // A provider with no multipart edit answers 404/405, or refuses that model: try the images in the body.
+  if (
+    transport === 'edits' &&
+    settings.editTransport !== 'edits' &&
+    !attempt.res.ok &&
+    editsUnavailable(attempt.res.status, attempt.json ? errorMessage(attempt.json) : attempt.text)
+  ) {
+    attempt = await post('inline');
   }
-  const text = await res.text();
-  let json;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    json = undefined;
-  }
+  const { res, text, json } = attempt;
   if (!res.ok) {
     throw new Error(`${target.provider || 'provider'} answered ${res.status}: ${json ? errorMessage(json) : text.slice(0, 300)}`);
   }

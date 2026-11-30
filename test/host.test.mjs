@@ -174,7 +174,9 @@ test('the workspace route makes the Images workspace: its folder, registered onc
 });
 
 test('settings normalize', () => {
-  assert.deepEqual(settingsOf(undefined), { enabled: true, provider: '', model: '', baseURL: '', apiKeyEnv: '', size: '1024x1024', quality: '', pricePerImage: 0, currency: 'USD', priceCatalog: '', timeoutMs: 180_000, workdir: '' });
+  assert.deepEqual(settingsOf(undefined), { enabled: true, provider: '', model: '', baseURL: '', apiKeyEnv: '', size: '1024x1024', quality: '', pricePerImage: 0, currency: 'USD', editTransport: 'auto', priceCatalog: '', timeoutMs: 180_000, workdir: '' });
+  assert.equal(settingsOf({ editTransport: ' inline ' }).editTransport, 'inline');
+  assert.equal(settingsOf({ editTransport: 'nonsense' }).editTransport, 'auto');
   assert.equal(settingsOf({ priceCatalog: false }).priceCatalog, 'off');
   assert.equal(settingsOf({ model: ' x ', timeoutMs: 5 }).model, 'x');
   assert.equal(settingsOf({ timeoutMs: 5 }).timeoutMs, 5);
@@ -301,6 +303,61 @@ test('input images turn the call into a multipart edit: attachment ids, earlier 
   const gif = join(h.home, 'a.gif');
   writeFileSync(gif, Buffer.from('474946383961020003000000000000000000000000', 'hex'));
   await assert.rejects(h.run({ prompt: 'x', images: [gif] }), /is image\/gif; image models take PNG, JPEG or WebP/);
+});
+
+test('a provider with no multipart edit gets its input images in the generation body', async () => {
+  const h = harness({
+    config: { model: 'agnes-image-2.5-flash', baseURL: 'https://api.agnes-ai.cn/v1', apiKeyEnv: 'MAGPIE_KEY', priceCatalog: false },
+  });
+  const file = join(h.home, 'photo.png');
+  writeFileSync(file, PNG_2x3);
+
+  const value = await h.run({ prompt: 'put a hat on it', images: [file], size: '1024x1536' });
+  const call = h.calls.find((c) => String(c.url).includes('/images/'));
+  assert.equal(call.url, 'https://api.agnes-ai.cn/v1/images/generations');
+  assert.equal(call.init.headers['content-type'], 'application/json');
+  const sent = JSON.parse(call.init.body);
+  assert.equal(sent.model, 'agnes-image-2.5-flash');
+  assert.equal(sent.size, '1024x1536');
+  assert.equal(sent.extra_body.image.length, 1);
+  assert.match(sent.extra_body.image[0], /^data:image\/png;base64,iVBOR/);
+  assert.equal(value.inputs, 1);
+});
+
+test('an edit the provider refuses as "no such model" falls back to the generation body once', async () => {
+  const h = harness();
+  const pass = globalThis.fetch;
+  let edits = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/images/edits')) {
+      edits += 1;
+      h.calls.push({ url: String(url), init });
+      return {
+        ok: false,
+        status: 403,
+        text: async () => JSON.stringify({ error: { message: 'team not allowed to access model. Tried to access gpt-image-1', type: 'team_model_access_denied' } }),
+      };
+    }
+    return pass(url, init);
+  };
+  const file = join(h.home, 'photo.png');
+  writeFileSync(file, PNG_2x3);
+
+  const value = await h.run({ prompt: 'put a hat on it', images: [file] });
+  const urls = h.calls.map((c) => String(c.url)).filter((url) => url.includes('/images/'));
+  assert.deepEqual(urls, ['http://127.0.0.1:3425/v1/images/edits', 'http://127.0.0.1:3425/v1/images/generations']);
+  assert.equal(edits, 1);
+  const retry = h.calls[h.calls.length - 1];
+  assert.equal(JSON.parse(retry.init.body).extra_body.image.length, 1);
+  assert.equal(value.inputs, 1);
+});
+
+test('a row that pins the edit transport is obeyed rather than falling back', async () => {
+  const h = harness({ config: { model: 'gpt-image-1', editTransport: 'edits' } });
+  globalThis.fetch = async () => ({ ok: false, status: 404, text: async () => '{"error":{"message":"Not Found"}}' });
+  const file = join(h.home, 'photo.png');
+  writeFileSync(file, PNG_2x3);
+  await assert.rejects(h.run({ prompt: 'x', images: [file] }), /answered 404/);
 });
 
 test('an earlier GIF is sent as its sprite sheet', async () => {
