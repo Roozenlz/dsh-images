@@ -16,7 +16,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildEditForm, buildInlineImageBody, buildRequest, dimensionsOf, editsEndpoint, editsUnavailable, extensionOf, imagesEndpoint, parseReply, errorMessage, prefersInlineImages, sniffMediaType, INPUT_TYPES, MAX_INPUT_IMAGES, SIZES } from './lib/provider.mjs';
+import { buildEditForm, buildInlineImageBody, buildRequest, dimensionsOf, editsEndpoint, extensionOf, imagesEndpoint, parseReply, errorMessage, prefersInlineImages, sniffMediaType, INPUT_TYPES, MAX_INPUT_IMAGES, SIZES } from './lib/provider.mjs';
 import { costFromList, estimateCost, familyOf, knownFamily, looksLikeImageModel, providerPerImage, totalsOf, PRICE_LIST_DATE } from './lib/pricing.mjs';
 import { catalogNames, catalogPerImage, createCatalog, lookupCatalog } from './lib/catalog.mjs';
 import { createStore, newId } from './lib/store.mjs';
@@ -491,45 +491,31 @@ export async function generate(ctx, settings, store, args, exec, keys, priceOf, 
 
   const timer = AbortSignal.timeout(settings.timeoutMs);
   const signal = exec?.signal ? AbortSignal.any([exec.signal, timer]) : timer;
+  // Input images go to the multipart edit, or inside the generation body. The request is
+  // sent one way only: a failed edit repeated as a generation could come back as a picture
+  // made without the input images.
   const transport = inputs.length > 0 ? editTransportOf(settings, target.baseURL) : 'none';
+  // A multipart body sets its own content type, boundary included.
+  const headers = { ...(transport === 'edits' ? {} : { 'content-type': 'application/json' }), ...target.headers };
+  if (target.apiKey !== '') headers.authorization = `Bearer ${target.apiKey}`;
+  const endpoint = transport === 'edits' ? editsEndpoint(target.baseURL) : imagesEndpoint(target.baseURL);
+  const payload = transport === 'edits' ? buildEditForm(body, inputs) : JSON.stringify(transport === 'inline' ? buildInlineImageBody(body, inputs) : body);
 
-  /** One attempt: the multipart edit, or a generation body carrying its images. */
-  const post = async (how) => {
-    // A multipart body sets its own content type, boundary included.
-    const headers = { ...(how === 'edits' ? {} : { 'content-type': 'application/json' }), ...target.headers };
-    if (target.apiKey !== '') headers.authorization = `Bearer ${target.apiKey}`;
-    const endpoint = how === 'edits' ? editsEndpoint(target.baseURL) : imagesEndpoint(target.baseURL);
-    const payload =
-      how === 'edits' ? buildEditForm(body, inputs) : JSON.stringify(how === 'inline' ? buildInlineImageBody(body, inputs) : body);
-    let response;
-    try {
-      response = await fetch(endpoint, { method: 'POST', headers, body: payload, signal });
-    } catch (error) {
-      if (exec?.signal?.aborted) throw new Error('the image request was cancelled');
-      if (timer.aborted) throw new Error(`the provider did not answer within ${Math.round(settings.timeoutMs / 1000)}s`);
-      throw new Error(`could not reach ${target.provider || target.baseURL}: ${error?.message ?? error}`);
-    }
-    const raw = await response.text();
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = undefined;
-    }
-    return { res: response, text: raw, json: parsed };
-  };
-
-  let attempt = await post(transport);
-  // A provider with no multipart edit answers 404/405, or refuses that model: try the images in the body.
-  if (
-    transport === 'edits' &&
-    settings.editTransport !== 'edits' &&
-    !attempt.res.ok &&
-    editsUnavailable(attempt.res.status, attempt.json ? errorMessage(attempt.json) : attempt.text)
-  ) {
-    attempt = await post('inline');
+  let res;
+  try {
+    res = await fetch(endpoint, { method: 'POST', headers, body: payload, signal });
+  } catch (error) {
+    if (exec?.signal?.aborted) throw new Error('the image request was cancelled');
+    if (timer.aborted) throw new Error(`the provider did not answer within ${Math.round(settings.timeoutMs / 1000)}s`);
+    throw new Error(`could not reach ${target.provider || target.baseURL}: ${error?.message ?? error}`);
   }
-  const { res, text, json } = attempt;
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = undefined;
+  }
   if (!res.ok) {
     throw new Error(`${target.provider || 'provider'} answered ${res.status}: ${json ? errorMessage(json) : text.slice(0, 300)}`);
   }

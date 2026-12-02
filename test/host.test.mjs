@@ -324,40 +324,43 @@ test('a provider with no multipart edit gets its input images in the generation 
   assert.equal(value.inputs, 1);
 });
 
-test('an edit the provider refuses as "no such model" falls back to the generation body once', async () => {
+test('a row can pin how input images travel, whatever the provider', async () => {
+  const inline = harness({ config: { model: 'gpt-image-1', editTransport: 'inline' } });
+  const file = join(inline.home, 'photo.png');
+  writeFileSync(file, PNG_2x3);
+  await inline.run({ prompt: 'put a hat on it', images: [file] });
+  const sent = inline.calls.find((c) => String(c.url).includes('/images/'));
+  assert.equal(sent.url, 'http://127.0.0.1:3425/v1/images/generations');
+  assert.equal(JSON.parse(sent.init.body).extra_body.image.length, 1);
+
+  const edits = harness({ config: { model: 'agnes-image-2.5-flash', baseURL: 'https://api.agnes-ai.cn/v1', apiKeyEnv: 'MAGPIE_KEY', priceCatalog: false, editTransport: 'edits' } });
+  const other = join(edits.home, 'photo.png');
+  writeFileSync(other, PNG_2x3);
+  await edits.run({ prompt: 'put a hat on it', images: [other] });
+  const call = edits.calls.find((c) => String(c.url).includes('/images/'));
+  assert.equal(call.url, 'https://api.agnes-ai.cn/v1/images/edits');
+  assert.ok(call.init.body instanceof FormData);
+});
+
+test('an edit the provider refuses is reported as it was answered, and sent once', async () => {
   const h = harness();
-  const pass = globalThis.fetch;
-  let edits = 0;
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith('/images/edits')) {
-      edits += 1;
-      h.calls.push({ url: String(url), init });
-      return {
-        ok: false,
-        status: 403,
-        text: async () => JSON.stringify({ error: { message: 'team not allowed to access model. Tried to access gpt-image-1', type: 'team_model_access_denied' } }),
-      };
-    }
-    return pass(url, init);
+  const posts = [];
+  globalThis.fetch = async (url) => {
+    posts.push(String(url));
+    return { ok: false, status: 400, text: async () => JSON.stringify({ error: { message: 'Invalid image file or mode for image 1, please check your image file.' } }) };
   };
   const file = join(h.home, 'photo.png');
   writeFileSync(file, PNG_2x3);
+  await assert.rejects(h.run({ prompt: 'x', images: [file] }), /answered 400: Invalid image file or mode for image 1/);
+  assert.deepEqual(posts.filter((url) => url.includes('/images/')), ['http://127.0.0.1:3425/v1/images/edits']);
 
-  const value = await h.run({ prompt: 'put a hat on it', images: [file] });
-  const urls = h.calls.map((c) => String(c.url)).filter((url) => url.includes('/images/'));
-  assert.deepEqual(urls, ['http://127.0.0.1:3425/v1/images/edits', 'http://127.0.0.1:3425/v1/images/generations']);
-  assert.equal(edits, 1);
-  const retry = h.calls[h.calls.length - 1];
-  assert.equal(JSON.parse(retry.init.body).extra_body.image.length, 1);
-  assert.equal(value.inputs, 1);
-});
-
-test('a row that pins the edit transport is obeyed rather than falling back', async () => {
-  const h = harness({ config: { model: 'gpt-image-1', editTransport: 'edits' } });
-  globalThis.fetch = async () => ({ ok: false, status: 404, text: async () => '{"error":{"message":"Not Found"}}' });
-  const file = join(h.home, 'photo.png');
-  writeFileSync(file, PNG_2x3);
-  await assert.rejects(h.run({ prompt: 'x', images: [file] }), /answered 404/);
+  posts.length = 0;
+  globalThis.fetch = async (url) => {
+    posts.push(String(url));
+    return { ok: false, status: 404, text: async () => '{"error":{"message":"Not Found"}}' };
+  };
+  await assert.rejects(h.run({ prompt: 'x', images: [file] }), /answered 404: Not Found/);
+  assert.deepEqual(posts.filter((url) => url.includes('/images/')), ['http://127.0.0.1:3425/v1/images/edits']);
 });
 
 test('an earlier GIF is sent as its sprite sheet', async () => {

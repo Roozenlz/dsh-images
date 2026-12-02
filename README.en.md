@@ -86,12 +86,11 @@ passes them in `images` (up to 16), each one of:
 With input images the request follows the provider's image API: one with OpenAI-style edits
 (`gpt-image-*`) gets the multipart `POST /images/edits` (the same model and fields); a provider that
 takes its pictures inside the generation body (Agnes, as `extra_body.image`) gets
-`/images/generations` with the images carried there. For a provider the plugin cannot tell apart it
-sends the edit first and, when that answers 404, 405 or refuses the model (`team not allowed to
-access model`), repeats the same request with the images in the body — the failed attempt is not
-surfaced. Inputs are PNG, JPEG or WebP; an earlier GIF is sent as its sprite sheet, so an animation
-can be revised. The tool card shows `from N input image(s)`. Set `editTransport` to `edits` or
-`inline` to pin one way for a provider.
+`/images/generations` with the images carried there. Every other provider gets the edit, and the
+request is sent once: an edit that fails is reported as the provider answered it, not repeated the
+other way. Inputs are PNG, JPEG or WebP; an earlier GIF is sent as its sprite sheet, so an animation
+can be revised. The tool card shows `from N input image(s)`. For a provider with no edits whose
+generation endpoint takes `extra_body.image`, set `editTransport` to `inline`; `edits` pins the edit.
 
 ## Animated GIFs
 

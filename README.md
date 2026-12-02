@@ -72,10 +72,10 @@ dsh plugin --profile web add @kadaliao/dsh-images
 
 带参考图时，请求按供应商的生图 API 来发：支持 OpenAI 风格编辑的（`gpt-image-*`）走
 `POST /images/edits`（multipart，模型和其他参数不变）；把参考图放进生成请求体的（Agnes 的
-`extra_body.image`）走 `/images/generations`，图就带在那个 body 里。认不出线路时先发 edits，
-对方答 404、405 或拒绝该模型（`team not allowed to access model` 之类）就自动改用生成请求体重发一次，
-那次失败不会冒到你面前。输入支持 PNG、JPEG、WebP；之前生成的 GIF 会以它的精灵图发出去，所以动图也能接着改。
-工具卡片上会显示「基于 N 张参考图」。要让某条线路固定走法，把 `editTransport` 设成 `edits` 或 `inline`。
+`extra_body.image`）走 `/images/generations`，图就带在那个 body 里。其他供应商一律走 edits，
+请求只发一次：edits 报错就原样报出来，不会改走另一种再发。输入支持 PNG、JPEG、WebP；之前生成的 GIF
+会以它的精灵图发出去，所以动图也能接着改。工具卡片上会显示「基于 N 张参考图」。供应商没有 edits、
+但生成接口收 `extra_body.image` 时，把 `editTransport` 设成 `inline`；设成 `edits` 则固定走 edits。
 
 ## 动图（GIF）
 
